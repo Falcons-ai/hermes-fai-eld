@@ -1,0 +1,21 @@
+name: fai-eld
+version: 1.2.0
+description: >-
+  Emergent Language Detection for Hermes Agent. Sends subagent assignments, subagent results and agent replies to an
+  FAI Agent Monitor you run, which scores each message and raises an alarm when a channel stops reading as human
+  language. Optional enforce mode blocks flagged delegation or messaging tool calls.
+author: FALCONS.AI
+license: Apache-2.0
+homepage: https://falcons.ai
+requires_hermes: ">=1.0.4"
+tags: [safety, monitoring, observability, multi-agent, emergent-language]
+provides_tools: []
+provides_hooks:
+  - subagent_start
+  - subagent_stop
+  - post_llm_call
+  - pre_tool_call
+requires_env:
+  - name: FAI_ELD_TOKEN
+    description: "Ingest token of your FAI Agent Monitor (FAI_INGEST_TOKEN on the monitor). The plugin stays off until this is set."
+    secret: true
