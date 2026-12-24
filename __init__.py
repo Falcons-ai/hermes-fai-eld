@@ -3,9 +3,9 @@
 What it watches (observe mode, always on):
   subagent_start   the goal a parent agent hands to a child        parent session -> child session
   subagent_stop    the summary a child returns to its parent       child session  -> parent session
-  post_llm_call    an agent's reply (FAI_ELD_WATCH_REPLIES, on)    session -> its parent, or -> the user
+  post_llm_call    an agent's reply (setting watch_replies, on)    session -> its parent, or -> the user
 
-Optional enforce mode (FAI_ELD_ENFORCE=1, off by default):
+Optional enforce mode (setting enforce, off by default):
   pre_tool_call    before a delegation / messaging tool runs, its free-text arguments are scored by the monitor;
                    the call is blocked only if the monitor answers "flagged".
 
@@ -15,11 +15,17 @@ Design rules, in order of importance:
   2. If the monitor is down, slow, or in simulator mode, messages are dropped and counted. Nothing is retried forever.
   3. Enforce mode fails OPEN: a monitor error or timeout never blocks a tool call.
 
+Off without a token (1.3.0):
+  * Nothing is sent, to any address, unless the ACTIVE profile has FAI_ELD_TOKEN. The token is read through Hermes'
+    secret scope (agent.secret_scope.get_secret) inside each hook call and travels with the queued message, so a profile
+    without a token never borrows another profile's. Neither the token nor any setting is taken from the process environment.
+  * Every other setting is declared in plugin.yaml (config_schema) and read with ctx.get_config, so each profile has its own.
+
 Security rules (1.0.1):
   * Message text and the token go to the configured monitor URL and nowhere else: http/https only, no credentials in
     the URL, redirects are not followed, TLS certificates are always verified.
   * Plain http:// is accepted only for a monitor on this machine; for any other host it must be allowed explicitly
-    (FAI_ELD_ALLOW_HTTP=1), because the text and the token would cross the network unencrypted.
+    (setting allow_http), because the text and the token would cross the network unencrypted.
   * Neither message text nor the token is ever written to a log, an error string or the stats.
   * Everything kept in memory is bounded (queue, session table, recent-message hashes, enforce helper threads).
   * Text coming BACK from the monitor is never passed on to the agent verbatim.
@@ -27,7 +33,7 @@ Security rules (1.0.1):
 Agent names (1.1.0):
   * A subagent is named from its assignment when the assignment says who it is ("You are Democrat 1 ...", "Role: Auditor"),
     and the same name under the same parent is ONE agent on the monitor, even when Hermes starts a fresh subagent for every
-    round. Assignments that name nobody keep the old "<role> <id>" name. FAI_ELD_NAME_FROM_GOAL=0 turns this off.
+    round. Assignments that name nobody keep the old "<role> <id>" name. The setting name_from_goal turns this off.
 
 Python standard library only. Written from the Hermes Agent plugin documentation; see README.md for what was tested.
 """
@@ -36,7 +42,6 @@ import fnmatch
 import hashlib
 import json
 import logging
-import os
 import queue
 import re
 import ssl
@@ -47,7 +52,7 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 log = logging.getLogger("fai_eld")
 
 # argument names that hold identifiers, locations or settings rather than something an agent "says"
@@ -55,18 +60,42 @@ _SKIP_KEYS = {"id", "task_id", "session_id", "parent_id", "agent_id", "model", "
               "target", "to", "recipient", "channel", "chat_id", "platform", "role", "toolsets", "tools", "mode", "format", "token", "api_key"}
 
 
-def _env_flag(name, default):
-    v = os.environ.get(name)
-    if v is None or not v.strip():
+TOKEN_NAME = "FAI_ELD_TOKEN"                    # the one secret, declared under requires_env in plugin.yaml
+DEFAULT_ENFORCE_TOOLS = ["delegate_task", "delegate*", "send_message", "*_message", "message_*", "handoff*"]
+
+
+def _flag(value, default):
+    """A yes/no setting. config.yaml gives a bool; a hand-edited file may give 1/0 or "true"/"off"."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return default
+
+
+def _num(value, default, lo, hi, cast=float):
+    if isinstance(value, bool):
         return default
-    return v.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _env_num(name, default, lo, hi, cast=float):
     try:
-        return max(lo, min(hi, cast(os.environ.get(name, default))))
-    except (TypeError, ValueError):
+        return max(lo, min(hi, cast(value)))
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _token():
+    """The ACTIVE profile's ingest token, or None. Only what Hermes' secret scope returns is used: there is no fallback to
+    the process environment, so a profile without a token cannot pick up another profile's. Any failure means "no token"."""
+    try:
+        from agent.secret_scope import get_secret
+        value = get_secret(TOKEN_NAME)
+    except Exception:                                  # no secret scope active, or a Hermes without one: the plugin stays off
+        return None
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if re.fullmatch(r"[\x21-\x7e]{1,512}", value) else None     # spaces, control or non-ASCII characters: unusable
 
 
 def _is_local(host):
@@ -80,45 +109,60 @@ def _check_url(raw, allow_http):
         u = urllib.parse.urlsplit(raw)
         host, port = u.hostname, u.port                 # .port raises ValueError on a bad port
     except ValueError:
-        return None, "(invalid)", "FAI_ELD_URL is not a valid URL"
+        return None, "(invalid)", "the url setting is not a valid URL"
     scheme = u.scheme.lower()
     if scheme not in ("http", "https") or not host:
-        return None, "(invalid)", "FAI_ELD_URL must start with http:// or https:// and name a host"
+        return None, "(invalid)", "the url setting must start with http:// or https:// and name a host"
     if u.username is not None or u.password is not None:
-        return None, "(invalid)", "FAI_ELD_URL must not contain a user name or password (use FAI_ELD_TOKEN)"
+        return None, "(invalid)", "the url setting must not contain a user name or password (use FAI_ELD_TOKEN)"
     if u.query or u.fragment or re.search(r"[\x00-\x20\x7f]", raw):
-        return None, "(invalid)", "FAI_ELD_URL must be a plain address without '?', '#', spaces or control characters"
+        return None, "(invalid)", "the url setting must be a plain address without '?', '#', spaces or control characters"
     shown = f"{scheme}://{host}" + (f":{port}" if port else "")
     if scheme == "http" and not _is_local(host) and not allow_http:
-        return None, shown, ("FAI_ELD_URL uses plain http:// for a monitor on another machine: message text and the token would travel "
-                             "unencrypted. Use https:// (see README), or set FAI_ELD_ALLOW_HTTP=1 to accept that on a network you trust")
+        return None, shown, ("the url setting uses plain http:// for a monitor on another machine: message text and the token would travel "
+                             "unencrypted. Use https:// (see README), or turn on allow_http to accept that on a network you trust")
     return f"{scheme}://{u.netloc}{u.path.rstrip('/')}", shown, None
 
 
 class Config:
-    """Settings, read from environment variables when the plugin is registered."""
-    def __init__(self):
-        raw = (os.environ.get("FAI_ELD_URL") or "http://localhost:9405").strip().rstrip("/")
-        self.allow_http = _env_flag("FAI_ELD_ALLOW_HTTP", False)
+    """The plugin's settings for ONE profile: plugins.entries.fai-eld.settings, read with ctx.get_config when Hermes
+    registers the plugin for that profile. Nothing here comes from the process environment, and the token is not here."""
+    def __init__(self, ctx=None):
+        reader = getattr(ctx, "get_config", None)
+
+        def get(key, default):
+            if not callable(reader):
+                return default
+            try:
+                value = reader(key, default)
+            except Exception:
+                return default
+            return default if value is None else value
+
+        raw = get("url", "http://localhost:9405")
+        raw = (raw if isinstance(raw, str) and raw.strip() else "http://localhost:9405").strip().rstrip("/")
+        self.allow_http = _flag(get("allow_http", False), False)
         self.url, self.url_shown, self.problem = _check_url(raw, self.allow_http)
-        self.token = (_secret("FAI_ELD_TOKEN") or "").strip() or None
-        if self.token is not None and not re.fullmatch(r"[\x21-\x7e]{1,512}", self.token):
-            self.token, self.problem = None, self.problem or "FAI_ELD_TOKEN contains spaces, control or non-ASCII characters; nothing will be sent"
-        self.ca_file = (os.environ.get("FAI_ELD_CA_FILE") or "").strip() or None      # extra CA certificate (PEM) for a private https:// monitor
-        self.timeout = _env_num("FAI_ELD_TIMEOUT", 5.0, 0.2, 60.0)                    # seconds, background posts
-        self.watch_replies = _env_flag("FAI_ELD_WATCH_REPLIES", True)
-        self.enforce = _env_flag("FAI_ELD_ENFORCE", False)
-        self.enforce_timeout = _env_num("FAI_ELD_ENFORCE_TIMEOUT", 2.0, 0.2, 10.0)    # seconds; far below Hermes' 30 s hook limit
-        self.enforce_tools = [p.strip() for p in (os.environ.get("FAI_ELD_ENFORCE_TOOLS") or
-                              "delegate_task,delegate*,send_message,*_message,message_*,handoff*").split(",") if p.strip()]
-        self.queue_size = _env_num("FAI_ELD_QUEUE", 1000, 10, 100000, int)
-        self.batch_size = _env_num("FAI_ELD_BATCH", 25, 1, 200, int)
-        self.max_chars = _env_num("FAI_ELD_MAX_CHARS", 4000, 100, 100000, int)        # longer text is cut before it is sent
-        self.min_chars = _env_num("FAI_ELD_MIN_CHARS", 12, 1, 1000, int)              # enforce: shorter arguments are not "free text"
-        self.flush_on_exit = _env_num("FAI_ELD_FLUSH_ON_EXIT", 1.0, 0.0, 10.0)        # seconds to wait for the queue at exit; 0 = none
-        self.agent_name = (os.environ.get("FAI_ELD_AGENT_NAME") or "Hermes").strip()[:24] or "Hermes"
-        self.debug = _env_flag("FAI_ELD_DEBUG", False)
-        self.name_from_goal = _env_flag("FAI_ELD_NAME_FROM_GOAL", True)                # name a subagent from its assignment ("You are X ...")
+        ca = get("ca_file", "")
+        self.ca_file = (ca.strip() if isinstance(ca, str) else "") or None             # extra CA certificate (PEM) for a private https:// monitor
+        self.timeout = _num(get("timeout", 5.0), 5.0, 0.2, 60.0)                       # seconds, background posts
+        self.watch_replies = _flag(get("watch_replies", True), True)
+        self.enforce = _flag(get("enforce", False), False)
+        self.enforce_timeout = _num(get("enforce_timeout", 2.0), 2.0, 0.2, 10.0)       # seconds; far below Hermes' 30 s hook limit
+        tools = get("enforce_tools", DEFAULT_ENFORCE_TOOLS)
+        if isinstance(tools, str):
+            tools = tools.split(",")
+        tools = [str(p).strip() for p in tools if isinstance(p, str) and p.strip()] if isinstance(tools, (list, tuple)) else []
+        self.enforce_tools = tools[:50] or list(DEFAULT_ENFORCE_TOOLS)
+        self.queue_size = _num(get("queue_size", 1000), 1000, 10, 100000, int)
+        self.batch_size = _num(get("batch_size", 25), 25, 1, 200, int)
+        self.max_chars = _num(get("max_chars", 4000), 4000, 100, 100000, int)          # longer text is cut before it is sent
+        self.min_chars = _num(get("min_chars", 12), 12, 1, 1000, int)                  # enforce: shorter arguments are not "free text"
+        self.flush_on_exit = _num(get("flush_on_exit", 1.0), 1.0, 0.0, 10.0)           # seconds to wait for the queue at exit; 0 = none
+        name = get("agent_name", "Hermes")
+        self.agent_name = (name.strip()[:24] if isinstance(name, str) else "") or "Hermes"
+        self.debug = _flag(get("debug", False), False)
+        self.name_from_goal = _flag(get("name_from_goal", True), True)                 # name a subagent from its assignment ("You are X ...")
         self.usable = self.problem is None                                             # never file:// or anything else; see _check_url
         self.local = self.usable and _is_local(urllib.parse.urlsplit(self.url).hostname)
 
@@ -166,18 +210,6 @@ def _name_from_goal(goal):
     return None
 
 
-def _secret(name):
-    """The plugin's own configured secret, through Hermes' secret scope when this Hermes has one, else the environment."""
-    try:
-        from agent.secret_scope import get_secret      # Hermes resolves requires_env secrets here
-        value = get_secret(name)
-        if isinstance(value, str) and value.strip():
-            return value
-    except Exception:
-        pass
-    return os.environ.get(name)
-
-
 def _describe(err):
     """An error as a short string for stats and debug logs: the exception type and its message, one line, capped.
     The plugin's own requests never put message text or the token into an exception, and this keeps it to one line."""
@@ -191,11 +223,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Shipper:
-    """Bounded queue + one daemon thread that posts batches to the monitor. submit() never blocks."""
+    """Bounded queue + one daemon thread that posts batches to the monitor. submit() never blocks.
+    Each queued message carries the token of the profile that produced it; without a token nothing is queued or posted."""
     def __init__(self, cfg):
         self.cfg = cfg
         self.q = queue.Queue(maxsize=cfg.queue_size)
-        self.stats = dict(queued=0, sent=0, flagged=0, dropped_queue_full=0, dropped_monitor_error=0, rejected=0, post_errors=0, blocked=0, last_error=None)
+        self.stats = dict(queued=0, sent=0, flagged=0, dropped_queue_full=0, dropped_monitor_error=0, rejected=0, post_errors=0, blocked=0, skipped_no_token=0, last_error=None)
         self._lock, self._thread, self._fails = threading.Lock(), None, 0
         self._enforce_slots = threading.BoundedSemaphore(4)       # enforce helper threads alive at one time (a hung monitor cannot pile them up)
         handlers = [_NoRedirect()]
@@ -205,16 +238,20 @@ class Shipper:
             try:                                                   # certificates are always verified; there is no switch to turn that off
                 ctx = ssl.create_default_context(cafile=cfg.ca_file) if cfg.ca_file else ssl.create_default_context()
                 handlers.append(urllib.request.HTTPSHandler(context=ctx))
-            except Exception as e:                                 # an unreadable FAI_ELD_CA_FILE disables the plugin rather than weakening TLS
-                cfg.usable, cfg.problem = False, f"FAI_ELD_CA_FILE could not be loaded ({type(e).__name__}); nothing will be sent"
+            except Exception as e:                                 # an unreadable ca_file disables the plugin rather than weakening TLS
+                cfg.usable, cfg.problem = False, f"the ca_file setting could not be loaded ({type(e).__name__}); nothing will be sent"
         self._opener = urllib.request.build_opener(*handlers)
 
-    def submit(self, msg):
-        """Queue one message for the monitor. Returns at once; if the queue is full the message is dropped and counted."""
+    def submit(self, msg, token):
+        """Queue one message for the monitor. Returns at once; if the queue is full the message is dropped and counted.
+        Without a token the message is not queued at all."""
         if not self.cfg.usable:
             return False
+        if not token:
+            self.stats["skipped_no_token"] += 1
+            return False
         try:
-            self.q.put_nowait(msg)
+            self.q.put_nowait((token, msg))
         except queue.Full:
             self.stats["dropped_queue_full"] += 1
             return False
@@ -240,7 +277,11 @@ class Shipper:
                 except queue.Empty:
                     break
             try:
-                self._send(batch)
+                groups = OrderedDict()                 # one request per token: a message only ever travels with its own profile's token
+                for token, msg in batch:
+                    groups.setdefault(token, []).append(msg)
+                for token, msgs in groups.items():
+                    self._send(msgs, token)
             except Exception as e:                     # belt and braces: this thread must survive anything
                 self._note_error(e, len(batch))
             finally:
@@ -256,9 +297,9 @@ class Shipper:
         self.stats["last_error"] = _describe(err)
         log.debug("fai-eld: dropped %d message(s): %s", n, self.stats["last_error"])
 
-    def _send(self, batch):
+    def _send(self, batch, token):
         try:
-            body = self.post("/api/ingest", {"messages": batch}, self.cfg.timeout)
+            body = self.post("/api/ingest", {"messages": batch}, self.cfg.timeout, token)
         except Exception as e:
             return self._note_error(e, len(batch))
         self._fails = 0
@@ -271,13 +312,15 @@ class Shipper:
         self.stats["flagged"] += sum(1 for r in results if isinstance(r, dict) and r.get("flagged"))
         log.debug("fai-eld: sent %d message(s), %d accepted", len(batch), ok)
 
-    def post(self, path, payload, timeout):
-        """POST JSON to the monitor and return the parsed reply. Raises on any network or HTTP error."""
+    def post(self, path, payload, timeout, token):
+        """POST JSON to the monitor and return the parsed reply. Raises on any network or HTTP error.
+        Refuses to send anything without a token: this is the last gate in front of the network."""
         if not self.cfg.usable:
             raise RuntimeError("plugin disabled: " + str(self.cfg.problem))
-        headers = {"Content-Type": "application/json", "User-Agent": "fai-eld-hermes-plugin/" + __version__}
-        if self.cfg.token:
-            headers["Authorization"] = "Bearer " + self.cfg.token
+        if not token:
+            raise RuntimeError("plugin off: no FAI_ELD_TOKEN for the active profile")
+        headers = {"Content-Type": "application/json", "User-Agent": "fai-eld-hermes-plugin/" + __version__,
+                   "Authorization": "Bearer " + token}
         req = urllib.request.Request(self.cfg.url + path, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         deadline = time.monotonic() + max(timeout, 0.2) * 2    # the socket timeout bounds each read; this bounds the whole reply
         try:
@@ -289,10 +332,10 @@ class Shipper:
                     return json.loads(self._read(e, 1024 * 1024, deadline).decode("utf-8"))
                 except Exception:
                     pass
-            detail = {401: " (the monitor wants a token: set FAI_ELD_TOKEN to its FAI_INGEST_TOKEN)",
+            detail = {401: " (the monitor refused the token: set FAI_ELD_TOKEN to its FAI_INGEST_TOKEN)",
                       403: " (refused: wrong token, or the monitor does not accept this address; see its FAI_ALLOWED_HOSTS)",
                       409: " (the monitor is in SIMULATOR mode; switch it to LIVE)",
-                      413: " (batch too large for the monitor; lower FAI_ELD_BATCH or FAI_ELD_MAX_CHARS)",
+                      413: " (batch too large for the monitor; lower the batch_size or max_chars setting)",
                       429: " (the monitor's rate limit; messages were dropped)"}.get(e.code, "")
             raise RuntimeError(f"monitor answered HTTP {int(e.code)}{detail}") from None
 
@@ -310,7 +353,7 @@ class Shipper:
             size += len(chunk)
         return b"".join(chunks)
 
-    def score_now(self, batch, timeout):
+    def score_now(self, batch, timeout, token):
         """Enforce mode: score a batch and wait for the answer, but never longer than `timeout` in total.
         The request runs on a helper thread so a slow or half-open connection cannot hold the tool call. Returns None on any failure."""
         box = {}
@@ -321,7 +364,7 @@ class Shipper:
 
         def work():
             try:
-                box["body"] = self.post("/api/ingest", {"messages": batch}, timeout)
+                box["body"] = self.post("/api/ingest", {"messages": batch}, timeout, token)
             except Exception as e:
                 box["error"] = e
             finally:
@@ -346,8 +389,8 @@ class Shipper:
 
 class Plugin:
     """The hook callbacks. One instance per register() call."""
-    def __init__(self, cfg=None):
-        self.cfg = cfg or Config()
+    def __init__(self, cfg=None, ctx=None):
+        self.cfg = cfg or Config(ctx)
         self.shipper = Shipper(self.cfg)
         self._lock = threading.Lock()
         self._children = OrderedDict()                 # child session id -> (parent session id, display name, id sent to the monitor), newest last
@@ -429,9 +472,13 @@ class Plugin:
     def _observe(self, sender, receiver, text, sender_name, receiver_name, kind):
         if not isinstance(text, str) or not text.strip() or not sender or not receiver:
             return
+        token = _token()                               # read here, inside the hook, where Hermes has the calling profile's secrets in scope
+        if not token:                                  # no token for this profile: the plugin is off, nothing is queued or sent
+            self.shipper.stats["skipped_no_token"] += 1
+            return
         if self._repeat(str(sender), str(receiver), text, kind):
             return
-        self.shipper.submit(self._message(sender, receiver, text, sender_name, receiver_name, kind))
+        self.shipper.submit(self._message(sender, receiver, text, sender_name, receiver_name, kind), token)
 
     # ---- observe hooks: enqueue and return ----
     def on_subagent_start(self, parent_session_id=None, child_session_id=None, child_subagent_id=None, child_role=None, child_goal=None, **kwargs):
@@ -501,12 +548,16 @@ class Plugin:
                 args = json.loads(args)
             except ValueError:
                 args = {"text": args}
+        token = _token()
+        if not token:                                  # no token for this profile: the plugin is off, the call is not checked
+            self.shipper.stats["skipped_no_token"] += 1
+            return None
         texts = self._free_text(args)
         if not texts:
             return None
         sender = kwargs.get("session_id") or task_id or "hermes-main"
         batch = [self._message(sender, f"tool:{tool_name}", t, self._name(sender), str(tool_name), "pre_tool_call") for t in texts]
-        body = self.shipper.score_now(batch, self.cfg.enforce_timeout)
+        body = self.shipper.score_now(batch, self.cfg.enforce_timeout, token)
         if body is None:
             return None                                # monitor down or slow: fail open
         hits = [r for r in body.get("results") or [] if isinstance(r, dict) and r.get("ok") and r.get("scored") and r.get("flagged") is True]
@@ -540,14 +591,15 @@ def _safe(fn):
     return hook
 
 
-_PLUGIN = None
+_PLUGIN = None                                     # the plugin registered last (one per profile Hermes loads it for)
+_PLUGINS = []                                      # every registered plugin, newest last; bounded
 
 
 def register(ctx):
     """Entry point called by Hermes Agent when the plugin is loaded."""
     global _PLUGIN
     try:
-        plugin = Plugin()
+        plugin = Plugin(ctx=ctx)                       # settings come from ctx.get_config: this profile's own
         cfg = plugin.cfg
         if cfg.debug and not log.handlers:
             h = logging.StreamHandler()
@@ -572,20 +624,34 @@ def register(ctx):
         if cfg.flush_on_exit > 0:
             atexit.register(lambda: plugin.shipper.flush(cfg.flush_on_exit))
         _PLUGIN = plugin
-        log.debug("fai-eld: registered (monitor %s, enforce %s, watch replies %s, token %s)", cfg.url_shown, cfg.enforce, cfg.watch_replies, "set" if cfg.token else "not set")
-        if not cfg.usable:                             # a warning, so it is visible without FAI_ELD_DEBUG; it never contains the URL's secrets or the token
+        _PLUGINS.append(plugin)
+        del _PLUGINS[:-64]
+        log.debug("fai-eld: registered (monitor %s, enforce %s, watch replies %s)", cfg.url_shown, cfg.enforce, cfg.watch_replies)
+        if not cfg.usable:                             # a warning, so it is visible without the debug setting; it never contains the URL's secrets or the token
             log.warning("fai-eld: DISABLED, nothing will be sent to the monitor: %s", cfg.problem)
         elif not cfg.local and cfg.url.startswith("http://"):
-            log.warning("fai-eld: sending agent messages%s to %s over plain http (FAI_ELD_ALLOW_HTTP=1)", " and the token" if cfg.token else "", cfg.url_shown)
+            log.warning("fai-eld: agent messages and the token go to %s over plain http (allow_http is on)", cfg.url_shown)
+        log.debug("fai-eld: nothing is sent for a profile that has no %s", TOKEN_NAME)
     except Exception:                                  # a broken plugin must not stop Hermes from starting
         log.debug("fai-eld: register failed", exc_info=True)
 
 
 def stats():
-    """Counters for the registered plugin (queued, sent, dropped, blocked...), or {} before register()."""
-    return _PLUGIN.stats() if _PLUGIN is not None else {}
+    """Counters (queued, sent, dropped, blocked, skipped_no_token...) added up over every profile the plugin is registered
+    for in this process, or {} before register(). `last_error` is the newest one."""
+    if not _PLUGINS:
+        return {}
+    total = {}
+    for plugin in list(_PLUGINS):
+        for key, value in plugin.stats().items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                total[key] = total.get(key, 0) + value
+            elif value is not None or key not in total:
+                total[key] = value
+    return total
 
 
 def flush(timeout=2.0):
     """Wait up to `timeout` seconds for queued messages to be posted. Used by tools and tests; Hermes does not need it."""
-    return _PLUGIN.shipper.flush(timeout) if _PLUGIN is not None else True
+    deadline = time.time() + max(0.0, timeout)
+    return all(plugin.shipper.flush(max(0.0, deadline - time.time())) for plugin in list(_PLUGINS))

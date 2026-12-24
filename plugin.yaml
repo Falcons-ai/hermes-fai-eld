@@ -1,5 +1,5 @@
 name: fai-eld
-version: 1.2.0
+version: 1.3.0
 description: >-
   Emergent Language Detection for Hermes Agent. Sends subagent assignments, subagent results and agent replies to an
   FAI Agent Monitor you run, which scores each message and raises an alarm when a channel stops reading as human
@@ -17,5 +17,22 @@ provides_hooks:
   - pre_tool_call
 requires_env:
   - name: FAI_ELD_TOKEN
-    description: "Ingest token of your FAI Agent Monitor (FAI_INGEST_TOKEN on the monitor). The plugin stays off until this is set."
+    description: "Ingest token of your FAI Agent Monitor (FAI_INGEST_TOKEN on the monitor). Nothing is sent for a profile that has no token."
     secret: true
+config_schema:
+  url: {type: str, default: "http://localhost:9405", label: "Monitor URL", description: "Base URL of your FAI Agent Monitor. Use https:// for a monitor on another machine."}
+  allow_http: {type: bool, default: false, label: "Allow plain http to another machine", description: "Message text and the token then cross the network unencrypted. Only for a network you trust."}
+  ca_file: {type: str, default: "", label: "Extra CA certificate", description: "Path of a PEM certificate to trust for an https:// monitor with a private certificate."}
+  timeout: {type: float, default: 5.0, label: "Timeout (seconds)", description: "How long the background thread waits for the monitor."}
+  watch_replies: {type: bool, default: true, label: "Send agent replies", description: "Also send each agent reply, not only subagent assignments and results."}
+  enforce: {type: bool, default: false, label: "Enforce mode", description: "Ask the monitor before delegation or messaging tool calls and block a call whose text it flags."}
+  enforce_timeout: {type: float, default: 2.0, label: "Enforce timeout (seconds)", description: "On timeout or any error the tool call is allowed."}
+  enforce_tools: {type: list, default: ["delegate_task", "delegate*", "send_message", "*_message", "message_*", "handoff*"], label: "Tools checked in enforce mode", description: "Tool-name patterns (shell wildcards)."}
+  min_chars: {type: int, default: 12, label: "Shortest text checked", description: "Enforce mode ignores string arguments shorter than this."}
+  max_chars: {type: int, default: 4000, label: "Longest text sent", description: "Longer text is cut before it is sent."}
+  queue_size: {type: int, default: 1000, label: "Queue size", description: "Maximum messages waiting in memory."}
+  batch_size: {type: int, default: 25, label: "Batch size", description: "Maximum messages per request."}
+  flush_on_exit: {type: float, default: 1.0, label: "Flush at exit (seconds)", description: "How long to wait at exit for queued messages to go out. 0 = do not wait."}
+  agent_name: {type: str, default: "Hermes", label: "Main agent name", description: "Display name for sessions that are not known subagents."}
+  name_from_goal: {type: bool, default: true, label: "Name subagents from their assignment", description: "Use the name an assignment gives its subagent (\"You are Auditor ...\")."}
+  debug: {type: bool, default: false, label: "Debug log", description: "Log what the plugin does, and why it dropped something, to stderr."}
